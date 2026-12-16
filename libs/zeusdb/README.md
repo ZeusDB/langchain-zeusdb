@@ -10,7 +10,7 @@
       <td><strong>Meta</strong></td>
       <td>
         <a href="https://pypi.org/project/langchain-zeusdb/"><img src="https://img.shields.io/pypi/v/langchain-zeusdb?label=PyPI&color=blue"></a>&nbsp;
-        <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10%7C3.11%7C3.12%7C3.13-blue?logo=python&logoColor=ffdd54"></a>&nbsp;
+        <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10%7C3.11%7C3.12%7C3.13%7C3.14%7C3.15-blue?logo=python&logoColor=ffdd54"></a>&nbsp;
         <a href="https://github.com/zeusdb/langchain-zeusdb/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg"></a>&nbsp;
         <a href="https://github.com/ZeusDB"><img src="https://github.com/user-attachments/assets/e140d900-1160-4eaa-85c0-2b3507a5f0f5" alt="ZeusDB"></a>&nbsp;
       </td>
@@ -41,7 +41,7 @@ A high-performance LangChain integration for ZeusDB, bringing enterprise-grade v
 - Structured logging with performance monitoring
 - Index persistence with complete state preservation
 - Advanced metadata filtering
-- Graceful error handling and fallback mechanisms
+- Errors that state their cause, and a broader search when results run short
 
 ## Quick Start
 
@@ -167,7 +167,7 @@ print(f"Found in docs store: {results[0].page_content}")                   # -> 
 **Expected results:**
 ```
 docs store count: 2
-docs store peek: [('aab2d1c1-7e02-4817-8dd8-6fb03570bb6f', {'text': 'Python is great', 'source': 'python'}), ('9a8a82cb-0e70-456c-9db2-556e464de14e', {'text': 'JavaScript is flexible', 'source': 'js'})]
+docs store peek: [('aab2d1c1-7e02-4817-8dd8-6fb03570bb6f', {'source': 'python', 'text': 'Python is great'}), ('9a8a82cb-0e70-456c-9db2-556e464de14e', {'source': 'js', 'text': 'JavaScript is flexible'})]
 Found in docs store: Python is great
 ```
 
@@ -185,7 +185,7 @@ For large datasets, use Product Quantization to reduce memory usage:
 # Create quantized index for memory efficiency
 quantization_config = {
     'type': 'pq',
-    'subvectors': 8,
+    'subvectors': 128,
     'bits': 8,
     'training_size': 10000
 }
@@ -198,7 +198,7 @@ index = vdb.create(
     quantization_config=quantization_config
 )
 
-vector_store = ZeusDBVectorStore(
+quantized_store = ZeusDBVectorStore(
     zeusdb_index=index,
     embedding=embeddings
 )
@@ -241,7 +241,7 @@ print("store peek:", loaded_store.zeusdb_index.list(2))
 
 **Notes**
  - The path is a directory, not a single file. Ensure the target is writable.
- - Saved indexes are cross-platform and include format/version info for compatibility checks.
+ - Saved indexes are cross-platform. An index saved with zeusdb 0.3.0 or later opens with zeusdb 0.3.0 or later.
  - If you used PQ, both the compression model and state are preserved—no need to retrain after loading.
  - You can continue to use all vector store APIs (similarity_search, retrievers, etc.) on the loaded_store.
 
@@ -256,7 +256,7 @@ Use these to control scoring, diversity, metadata filtering, and retriever integ
 #### Similarity search with scores
 
 Returns `(Document, raw_distance)` pairs from ZeusDB — **lower distance = more similar**.  
-If you prefer normalized relevance in `[0, 1]`, use `similarity_search_with_relevance_scores`.
+For relevance scores between 0 and 1, where 1 is the most similar, use `similarity_search_with_relevance_scores`. Pass `score_threshold` to keep only results at or above a relevance score.
 
 ```python
 # Similarity search with scores
@@ -501,7 +501,7 @@ else:
 ```
 Index size: 2 vectors
 Dimension: 1536 | Space: cosine | Index type: HNSW
-Search QPS: 53807
+Search QPS: <varies by machine>
 Index is not quantized
 ```
 
@@ -520,7 +520,8 @@ import logging
 
 # Operations are automatically logged with performance metrics
 vector_store.add_documents(docs)
-# Logs: {"operation":"vector_addition","total_inserted":2,"duration_ms":45}
+# At INFO level in JSON format, one of the records reads
+# {"message": "Add documents completed", "operation": "add_documents", "total_inserted": 2, ...}
 
 # Control logging with environment variables if needed
 # ZEUSDB_LOG_LEVEL=debug ZEUSDB_LOG_FORMAT=json python your_app.py
@@ -539,7 +540,7 @@ vdb = VectorDatabase()
 index = vdb.create(
     index_type="hnsw",           # Index algorithm
     dim=1536,                    # Vector dimension
-    space="cosine",              # Distance metric: cosine, l2, l1
+    space="cosine",              # Distance metric: cosine, dot, l2, l1
     m=16,                        # HNSW connectivity
     ef_construction=200,         # Build-time search width
     expected_size=100000,        # Expected number of vectors
@@ -560,23 +561,31 @@ results = vector_store.similarity_search(
 
 ## Error Handling
 
-The integration includes comprehensive error handling:
+Errors from ZeusDB reach your code as exceptions. Adding documents raises `ValueError` before it stores anything where a metadata value has a type ZeusDB does not store. ZeusDB stores `None`, `bool`, `int`, `float`, `str`, `list` and `dict` values. A search that ZeusDB refuses, such as one whose filter holds a `datetime`, raises ZeusDB's error with its reason.
 
 ```python
+from datetime import date
+
 try:
-    results = vector_store.similarity_search("query")
-    print(results)
-except Exception as e:
-    # Graceful degradation with logging
-    print(f"Search failed: {e}")
-    # Fallback logic here
+    vector_store.add_texts(
+        ["Release notes"],
+        metadatas=[{"released": date(2025, 8, 22)}],
+        ids=["notes"],
+    )
+except ValueError as e:
+    print(e)
+```
+
+**Expected results:**
+```
+The metadata of document 0, id 'notes', holds a value of type date at key 'released'. A metadata value is None, a bool, an int, a float, a str, a list or a dict. This call stored no documents.
 ```
 
 ## Requirements
 
-- **Python**: 3.10 or higher
-- **ZeusDB**: 0.0.8 or higher
-- **LangChain Core**: 0.3.74 or higher
+- **Python**: 3.10 or later
+- **ZeusDB**: 0.3.0 or later, below 0.4.0
+- **LangChain Core**: 1.3.3 or later, below 2.0.0
 
 ## Installation from Source
 
@@ -610,12 +619,15 @@ In internal benchmarks, ZeusDB has demonstrated exceptional performance for larg
 ## Compatibility
 
 ### LangChain Versions
-- **LangChain Core**: 0.3.74+
+- **LangChain Core**: 1.3.3 or later, below 2.0.0
 
 ### Distance Metrics
 - **Cosine**: Default, normalized similarity
+- **Dot product**: Inner product
 - **Euclidean (L2)**: Geometric distance
 - **Manhattan (L1)**: City-block distance
+
+Relevance scores lie between 0 and 1 under every metric. Under cosine, the relevance is the cosine similarity, and under dot product it is the inner product, each held to the range 0 to 1. Under L2 and L1, the relevance is 1 / (1 + distance).
 
 ### Embedding Models
 Compatible with any embedding provider:
@@ -632,7 +644,7 @@ Compatible with any embedding provider:
 
 ## Contributing
 
-We welcome contributions! Please see our [Contributing Guide](CONTRIBUTING.md) for details.
+We welcome contributions.
 
 1. Fork the repository
 2. Create a feature branch

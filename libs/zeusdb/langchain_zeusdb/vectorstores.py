@@ -35,6 +35,8 @@ Usage:
 from __future__ import annotations
 
 import math
+import numbers
+import operator
 import uuid
 import warnings
 from contextlib import contextmanager
@@ -47,6 +49,7 @@ from typing import (
     Iterable,
     Iterator,
     List,
+    Mapping,
     MutableMapping,
     Optional,
     Sequence,
@@ -84,7 +87,7 @@ except Exception:  # fallback for OSS/dev environments
                 kwargs["extra"] = extra
             return msg, kwargs
 
-    def _get_logger(name: str) -> logging.LoggerAdapter:
+    def _get_logger(name: Optional[str] = None) -> logging.LoggerAdapter:
         base = logging.getLogger(name)
         if not base.handlers:
             base.addHandler(logging.NullHandler())
@@ -175,8 +178,139 @@ else:
         async def run_in_executor(*_a: Any, **_k: Any):  # type: ignore[no-redef]
             raise ImportError(
                 "ZeusDBLangChain requires `langchain-core`. "
-                "Install with: pip/uv install 'zeusdb-vector-database[langchain]'"
+                "Install with: pip install langchain-core"
             )
+
+
+# -----------------------------------------------------------------------------
+# Relevance scores and the metadata values ZeusDB stores
+# -----------------------------------------------------------------------------
+def _similarity_relevance_score_fn(distance: float) -> float:
+    """Relevance of a distance of 1 minus a similarity, held to 0 to 1."""
+    if not math.isfinite(distance):
+        return 0.0
+    return min(1.0, max(0.0, 1.0 - distance))
+
+
+def _distance_relevance_score_fn(distance: float) -> float:
+    """Relevance of a distance from 0 up, as 1 / (1 + distance)."""
+    if not math.isfinite(distance):
+        return 0.0
+    return 1.0 / (1.0 + max(0.0, distance))
+
+
+_RELEVANCE_SCORE_FNS: Dict[str, Callable[[float], float]] = {
+    "cosine": _similarity_relevance_score_fn,
+    "dot": _similarity_relevance_score_fn,
+    "l2": _distance_relevance_score_fn,
+    "l1": _distance_relevance_score_fn,
+}
+
+_METADATA_MAX_LEVEL = 128
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+_METADATA_TYPES = (
+    "A metadata value is None, a bool, an int, a float, a str, a list or a dict."
+)
+_STORED_NOTHING = "This call stored no documents."
+
+
+def _encodes_as_utf8(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _is_numpy_bool(value: Any) -> bool:
+    kind = type(value)
+    return kind.__module__ == "numpy" and kind.__name__ in ("bool", "bool_")
+
+
+def _refused_metadata_value(
+    value: Any, path: List[str], level: int
+) -> Optional[Tuple[str, List[str], str]]:
+    """Find a value in metadata that ZeusDB does not store.
+
+    Args:
+        value: The value to check, with every list and dict inside it.
+        path: The keys and items that lead to the value.
+        level: How deep the value lies, where the metadata dict is level 1.
+
+    Returns:
+        None where ZeusDB stores the value. Otherwise what the value holds,
+        the path to it and the rule it does not meet.
+    """
+    if level > _METADATA_MAX_LEVEL:
+        return (
+            f"lists and dicts nested deeper than {_METADATA_MAX_LEVEL} levels",
+            path[:1],
+            "Metadata nests lists and dicts at most "
+            f"{_METADATA_MAX_LEVEL} levels deep.",
+        )
+    if value is None or isinstance(value, bool) or _is_numpy_bool(value):
+        return None
+    if isinstance(value, str):
+        if _encodes_as_utf8(value):
+            return None
+        return (
+            "a str with a lone surrogate",
+            path,
+            "A metadata str holds no lone surrogate.",
+        )
+    try:
+        number = operator.index(value)
+    except TypeError:
+        pass
+    else:
+        if _INT64_MIN <= number <= _INT64_MAX:
+            return None
+        return (
+            "an int outside the range from -2**63 to 2**63 - 1",
+            path,
+            "Give such an int as a str.",
+        )
+    if isinstance(value, numbers.Real) and not isinstance(value, numbers.Rational):
+        as_float = float(value)
+        if not math.isfinite(as_float):
+            return (
+                "a float that is not finite",
+                path,
+                "Give None or a str in its place.",
+            )
+        if as_float == value:
+            return None
+        return (
+            f"a value of type {type(value).__name__} that a float holds only rounded",
+            path,
+            "Give it as a float or a str.",
+        )
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            found = _refused_metadata_value(item, [*path, f"item {index}"], level + 1)
+            if found is not None:
+                return found
+        return None
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                return (
+                    f"a key of type {type(key).__name__}",
+                    path,
+                    "A metadata key is a str.",
+                )
+            if not _encodes_as_utf8(key):
+                return (
+                    "a key with a lone surrogate",
+                    path,
+                    "A metadata key holds no lone surrogate.",
+                )
+            found = _refused_metadata_value(item, [*path, f"key {key!r}"], level + 1)
+            if found is not None:
+                return found
+        return None
+    return (f"a value of type {type(value).__name__}", path, _METADATA_TYPES)
 
 
 class ZeusDBVectorStore(_LCVectorStore):
@@ -204,8 +338,7 @@ class ZeusDBVectorStore(_LCVectorStore):
                 "ZeusDBLangChain requires langchain-core package.\n"
                 "Install with one of:\n"
                 "  uv pip install langchain-core\n"
-                "  pip install langchain-core\n"
-                "  pip/uv install 'zeusdb-vector-database[langchain]'"
+                "  pip install langchain-core"
             )
 
         super().__init__(**kwargs)
@@ -231,7 +364,15 @@ class ZeusDBVectorStore(_LCVectorStore):
     # Relevance score normalization selection (used by LC base helpers)
     # -------------------------------------------------------------------------
     def _select_relevance_score_fn(self) -> Callable[[float], float]:
-        """Choose correct normalization for ZeusDB's distance metric."""
+        """Choose the relevance score function for ZeusDB's distance metric.
+
+        Under `cosine` and `dot`, the relevance is 1 minus the distance, held
+        to 0 to 1. Under `l2` and `l1`, it is 1 / (1 + distance). A distance
+        that is not finite scores 0.
+
+        Raises:
+            ValueError: Where the index reports a metric ZeusDB does not offer.
+        """
         space = "cosine"
         try:
             space_attr = getattr(self.zeusdb_index, "space", None)
@@ -251,13 +392,12 @@ class ZeusDBVectorStore(_LCVectorStore):
             space=space,
         )
 
-        if space == "cosine":
-            return self._cosine_relevance_score_fn
-        elif space in {"l2", "euclidean"}:
-            return self._euclidean_relevance_score_fn
-        elif space == "l1":
-            return self._euclidean_relevance_score_fn  # approximation
-        return self._cosine_relevance_score_fn
+        if space not in _RELEVANCE_SCORE_FNS:
+            raise ValueError(
+                f"The index reports the distance metric {space!r}. ZeusDB "
+                "offers cosine, dot, l2 and l1."
+            )
+        return _RELEVANCE_SCORE_FNS[space]
 
     # -------------------------------------------------------------------------
     # Conversions
@@ -274,63 +414,117 @@ class ZeusDBVectorStore(_LCVectorStore):
 
         return Document(id=zeusdb_id, page_content=str(page_content), metadata=metadata)
 
-    def _langchain_docs_to_zeusdb_format(
-        self, documents: List[Document]
+    def _check_metadata(
+        self, index: int, record_id: str, metadata: Any
     ) -> Dict[str, Any]:
-        """Convert LangChain Documents to ZeusDB batch format."""
-        if not documents:
-            return {"ids": [], "metadatas": [], "texts": []}
+        """Return a copy of one document's metadata, as ZeusDB stores it.
 
-        ids: List[str] = []
-        metadatas: List[dict] = []
-        texts: List[str] = []
+        Raises:
+            ValueError: Where the metadata holds the key `text_key` names, or a
+                value ZeusDB does not store.
+        """
+        where = f"The metadata of document {index}, id {record_id!r},"
+        if metadata is None:
+            return {}
+        if not isinstance(metadata, Mapping):
+            raise ValueError(
+                f"{where} is of type {type(metadata).__name__}. Metadata is a "
+                f"dict. {_STORED_NOTHING}"
+            )
+        record = dict(metadata)
+        if self.text_key in record:
+            raise ValueError(
+                f"{where} holds the key {self.text_key!r}, which this store keeps "
+                "the page content under. Rename that key, or create the store "
+                f"with another text_key. {_STORED_NOTHING}"
+            )
+        refused = _refused_metadata_value(record, [], 1)
+        if refused is not None:
+            held, path, rule = refused
+            place = f" at {', '.join(path)}" if path else ""
+            raise ValueError(f"{where} holds {held}{place}. {rule} {_STORED_NOTHING}")
+        return record
 
-        for doc in documents:
-            did = str(doc.id) if doc.id is not None else str(uuid.uuid4())
-            ids.append(did)
-            texts.append(doc.page_content)
-            md = dict(doc.metadata or {})
-            md[self.text_key] = doc.page_content
-            metadatas.append(md)
-
-        logger.debug(
-            "Converted documents to ZeusDB format",
-            operation="docs_to_zeusdb_format",
-            doc_count=len(documents),
-            has_ids=all(d.id is not None for d in documents),
-        )
-
-        return {"ids": ids, "metadatas": metadatas, "texts": texts}
-
-    def _langchain_texts_to_zeusdb_format(
+    def _prepare_records(
         self,
         texts: List[str],
-        metadatas: Optional[List[Dict]] = None,
-        ids: Optional[List[str]] = None,
-    ) -> Dict[str, Any]:
-        """Convert LangChain text format to ZeusDB batch format."""
+        metadatas: Optional[Sequence[Any]],
+        ids: Optional[Sequence[Any]],
+    ) -> Tuple[List[str], List[Dict[str, Any]]]:
+        """Return the id and the metadata ZeusDB stores for each text.
+
+        Each id passes through `str()`, and an id of None takes a new UUID.
+
+        Raises:
+            ValueError: Where the lengths differ, two documents share an id, or
+                metadata holds the key `text_key` names or a value ZeusDB does
+                not store.
+        """
         if metadatas is None:
-            metadatas = [{} for _ in texts]
+            metadatas = [None] * len(texts)
         if ids is None:
-            ids = [str(uuid.uuid4()) for _ in texts]
+            ids = [None] * len(texts)
         if not (len(texts) == len(metadatas) == len(ids)):
             raise ValueError("texts, metadatas, and ids must have the same length")
 
-        enriched_mds = []
-        for i, md in enumerate(metadatas):
-            md2 = dict(md or {})
-            md2[self.text_key] = texts[i]
-            enriched_mds.append(md2)
+        record_ids = [str(uuid.uuid4()) if i is None else str(i) for i in ids]
+        first_index: Dict[str, int] = {}
+        for index, record_id in enumerate(record_ids):
+            if record_id in first_index:
+                raise ValueError(
+                    f"Documents {first_index[record_id]} and {index} share the id "
+                    f"{record_id!r}. Each document in one call needs its own id. "
+                    f"{_STORED_NOTHING}"
+                )
+            first_index[record_id] = index
 
-        logger.debug(
-            "Converted texts to ZeusDB format",
-            operation="texts_to_zeusdb_format",
-            text_count=len(texts),
-            has_metadata=metadatas is not None,
-            has_ids=ids is not None,
+        records_metadata = []
+        for index, (text, metadata) in enumerate(zip(texts, metadatas)):
+            record = self._check_metadata(index, record_ids[index], metadata)
+            record[self.text_key] = text
+            records_metadata.append(record)
+        return record_ids, records_metadata
+
+    def _store_records(
+        self,
+        texts: List[str],
+        record_ids: List[str],
+        records_metadata: List[Dict[str, Any]],
+        overwrite: Any,
+    ) -> Tuple[int, float, float]:
+        """Embed the texts and add them to ZeusDB.
+
+        Returns:
+            How many records ZeusDB stored, and the embedding and adding times
+            in milliseconds.
+
+        Raises:
+            ValueError: Where ZeusDB refuses any record. The message states how
+                many records ZeusDB stored and quotes each of its reasons.
+        """
+        t0 = perf_counter()
+        vectors = self.embedding.embed_documents(texts)
+        embed_ms = (perf_counter() - t0) * 1000
+
+        t1 = perf_counter()
+        result = self.zeusdb_index.add(
+            {"ids": record_ids, "metadatas": records_metadata, "vectors": vectors},
+            overwrite=overwrite,
         )
+        add_ms = (perf_counter() - t1) * 1000
 
-        return {"ids": ids, "metadatas": enriched_mds, "texts": texts}
+        reasons = [str(error) for error in getattr(result, "errors", None) or []]
+        refused = max(int(getattr(result, "total_errors", 0) or 0), len(reasons))
+        inserted = getattr(result, "total_inserted", None)
+        if inserted is None:
+            inserted = len(texts) - refused
+        if refused:
+            message = (
+                f"ZeusDB stored {inserted} of {len(texts)} documents and refused "
+                f"{refused}."
+            )
+            raise ValueError("\n".join([message, *reasons]))
+        return int(inserted), embed_ms, add_ms
 
     # -------------------------------------------------------------------------
     # Small helpers
@@ -487,11 +681,25 @@ class ZeusDBVectorStore(_LCVectorStore):
         ids: Optional[List[str]] = None,
         **kwargs: Any,
     ) -> List[str]:
-        """Add texts to the vector store."""
+        """Add texts to the vector store.
+
+        Each id passes through `str()`, and a text with no id takes a new UUID.
+
+        Returns:
+            The id of each text, once ZeusDB stores them all.
+
+        Raises:
+            ValueError: Where two texts in one call share an id, or metadata
+                holds the key `text_key` names or a value ZeusDB does not
+                store, before anything is added. Also where ZeusDB refuses a
+                text, stating how many ZeusDB stored and quoting its reasons.
+        """
         texts_list = list(texts)
         if not texts_list:
             logger.debug("No texts to add", operation="add_texts")
             return []
+
+        record_ids, records_metadata = self._prepare_records(texts_list, metadatas, ids)
 
         logger.info(
             "Adding texts to vector store",
@@ -502,85 +710,42 @@ class ZeusDBVectorStore(_LCVectorStore):
         )
 
         with operation_context("add_texts", text_count=len(texts_list)):
-            try:
-                t0 = perf_counter()
-                vectors = self.embedding.embed_documents(texts_list)
-                embed_ms = (perf_counter() - t0) * 1000
-            except Exception:
-                logger.error(
-                    "Embedding failed",
-                    operation="add_texts",
-                    text_count=len(texts_list),
-                    exc_info=True,
-                )
-                return []
+            inserted, embed_ms, add_ms = self._store_records(
+                texts_list,
+                record_ids,
+                records_metadata,
+                overwrite=kwargs.get("overwrite", True),
+            )
+            logger.info(
+                "Add texts completed",
+                operation="add_texts",
+                embed_ms=embed_ms,
+                add_ms=add_ms,
+                total_inserted=inserted,
+            )
 
-            batch = self._langchain_texts_to_zeusdb_format(texts_list, metadatas, ids)
-            batch["vectors"] = vectors
-            batch.pop("texts", None)
-
-            t1 = perf_counter()
-            try:
-                result = self.zeusdb_index.add(
-                    batch, overwrite=kwargs.get("overwrite", True)
-                )
-                add_ms = (perf_counter() - t1) * 1000
-
-                # Handle result feedback with structured logging
-                if hasattr(result, "is_success") and hasattr(result, "total_errors"):
-                    if not result.is_success() and result.total_errors > 0:
-                        logger.warning(
-                            "Some texts failed to add",
-                            operation="add_texts",
-                            total_errors=result.total_errors,
-                            success_count=getattr(result, "total_inserted", 0),
-                        )
-
-                        # Verbose error details at DEBUG level to avoid noise
-                        if kwargs.get("verbose", False):
-                            errors = getattr(result, "errors", [])
-                            if isinstance(errors, list):
-                                for i, err in enumerate(errors[:5]):
-                                    logger.debug(
-                                        "Add error item",
-                                        operation="add_texts",
-                                        error_index=i,
-                                        error_message=str(err),
-                                    )
-
-                inserted = getattr(result, "total_inserted", None)
-                logger.info(
-                    "Add texts completed",
-                    operation="add_texts",
-                    embed_ms=embed_ms,
-                    add_ms=add_ms,
-                    total_inserted=inserted
-                    if inserted is not None
-                    else len(texts_list),
-                )
-
-            except Exception as e:
-                add_ms = (perf_counter() - t1) * 1000
-                logger.error(
-                    "ZeusDB add_texts failed",
-                    operation="add_texts",
-                    text_count=len(texts_list),
-                    embed_ms=embed_ms,
-                    add_ms=add_ms,
-                    error=str(e),
-                    error_type=type(e).__name__,
-                    exc_info=True,
-                )
-
-        return batch["ids"]
+        return record_ids
 
     def add_documents(self, documents: List[Document], **kwargs: Any) -> List[str]:
-        """Add LangChain Documents to the vector store."""
+        """Add LangChain Documents to the vector store.
+
+        Each document takes its id from `ids` where given, and otherwise its
+        own id. The documents themselves stay unchanged.
+
+        Returns:
+            The id of each document, once ZeusDB stores them all.
+
+        Raises:
+            ValueError: Where two documents in one call share an id, or
+                metadata holds the key `text_key` names or a value ZeusDB does
+                not store, before anything is added. Also where ZeusDB refuses
+                a document, stating how many ZeusDB stored and quoting its
+                reasons.
+        """
         if not documents:
             logger.debug("No documents to add", operation="add_documents")
             return []
 
-        # CRITICAL: Handle ids parameter from kwargs (LangChain test requirement)
         provided_ids = kwargs.get("ids")
         if provided_ids is not None:
             if len(provided_ids) != len(documents):
@@ -588,75 +753,38 @@ class ZeusDBVectorStore(_LCVectorStore):
                     f"Number of ids ({len(provided_ids)}) must match "
                     f"number of documents ({len(documents)})"
                 )
-            # Set the IDs on the documents so they get preserved
-            for doc, doc_id in zip(documents, provided_ids):
-                doc.id = doc_id
+            ids = list(provided_ids)
+        else:
+            ids = [doc.id for doc in documents]
+
+        texts = [doc.page_content for doc in documents]
+        record_ids, records_metadata = self._prepare_records(
+            texts, [doc.metadata for doc in documents], ids
+        )
 
         logger.info(
             "Adding documents to vector store",
             operation="add_documents",
             doc_count=len(documents),
-            has_ids=all(d.id is not None for d in documents),
+            has_ids=all(i is not None for i in ids),
         )
 
         with operation_context("add_documents", doc_count=len(documents)):
-            batch = self._langchain_docs_to_zeusdb_format(documents)
+            inserted, embed_ms, add_ms = self._store_records(
+                texts,
+                record_ids,
+                records_metadata,
+                overwrite=kwargs.get("overwrite", True),
+            )
+            logger.info(
+                "Add documents completed",
+                operation="add_documents",
+                embed_ms=embed_ms,
+                add_ms=add_ms,
+                total_inserted=inserted,
+            )
 
-            try:
-                t0 = perf_counter()
-                vectors = self.embedding.embed_documents(batch["texts"])
-                embed_ms = (perf_counter() - t0) * 1000
-            except Exception:
-                logger.error(
-                    "Embedding failed",
-                    operation="add_documents",
-                    doc_count=len(documents),
-                    exc_info=True,
-                )
-                return []
-
-            batch["vectors"] = vectors
-            batch.pop("texts", None)
-
-            t1 = perf_counter()
-            try:
-                result = self.zeusdb_index.add(
-                    batch, overwrite=kwargs.get("overwrite", True)
-                )
-                add_ms = (perf_counter() - t1) * 1000
-
-                if hasattr(result, "is_success") and hasattr(result, "total_errors"):
-                    if not result.is_success() and result.total_errors > 0:
-                        logger.warning(
-                            "Some documents failed to add",
-                            operation="add_documents",
-                            total_errors=result.total_errors,
-                            success_count=getattr(result, "total_inserted", 0),
-                        )
-
-                inserted = getattr(result, "total_inserted", None)
-                logger.info(
-                    "Add documents completed",
-                    operation="add_documents",
-                    embed_ms=embed_ms,
-                    add_ms=add_ms,
-                    total_inserted=inserted if inserted is not None else len(documents),
-                )
-
-            except Exception as e:
-                add_ms = (perf_counter() - t1) * 1000
-                logger.error(
-                    "ZeusDB add_documents failed",
-                    operation="add_documents",
-                    doc_count=len(documents),
-                    embed_ms=embed_ms,
-                    add_ms=add_ms,
-                    error=str(e),
-                    error_type=type(e).__name__,
-                    exc_info=True,
-                )
-
-        return batch["ids"]
+        return record_ids
 
     # Similiarty Search
     # This falls back to returning any available documents rather
@@ -688,155 +816,126 @@ class ZeusDBVectorStore(_LCVectorStore):
             embed_ms = (perf_counter() - t0) * 1000
 
             t1 = perf_counter()
-            try:
-                # First attempt: Normal HNSW search
-                results = self.zeusdb_index.search(
-                    vector=q_vec,
-                    filter=kwargs.get("filter"),
-                    top_k=k,
-                    ef_search=kwargs.get("ef_search"),
-                    return_vector=False,
+            # First attempt: Normal HNSW search
+            results = self.zeusdb_index.search(
+                vector=q_vec,
+                filter=kwargs.get("filter"),
+                top_k=k,
+                ef_search=kwargs.get("ef_search"),
+                return_vector=False,
+            )
+
+            docs = [self._zeusdb_result_to_document(r) for r in results]
+
+            # If we got fewer results than requested (and no filters),
+            # try to find more documents using a broader search.
+            # This handles cases where HNSW doesn't return enough results
+            # due to negative similarities in the test embedding function.
+
+            if len(docs) < k and not has_filter:
+                logger.debug(
+                    "Got fewer results than requested, trying broader search",
+                    operation="similarity_search",
+                    initial_results=len(docs),
+                    requested_k=k,
                 )
 
-                docs = [self._zeusdb_result_to_document(r) for r in results]
+                # Get total document count to see if more documents are available
+                total_docs = self.get_vector_count()
 
-                # ENHANCED FIX FOR LANGCHAIN TESTS:
-                # If we got fewer results than requested (and no filters),
-                # try to find more documents using a broader search.
-                # This handles cases where HNSW doesn't return enough results
-                # due to negative similarities in the test embedding function.
-
-                if len(docs) < k and not has_filter:
-                    logger.debug(
-                        "Got fewer results than requested, trying broader search",
-                        operation="similarity_search",
-                        initial_results=len(docs),
-                        requested_k=k,
+                if total_docs > len(docs):
+                    # Try with much higher ef_search to
+                    # force HNSW to return more results
+                    broader_results = self.zeusdb_index.search(
+                        vector=q_vec,
+                        filter=None,  # No filter for this fallback
+                        # Request up to k or total available
+                        top_k=min(k, total_docs),
+                        ef_search=max(500, total_docs * 3),  # Very high ef_search
+                        return_vector=False,
                     )
 
-                    # Get total document count to see if more documents are available
-                    total_docs = self.get_vector_count()
+                    if len(broader_results) > len(docs):
+                        # We found more documents with broader search
+                        broader_docs = [
+                            self._zeusdb_result_to_document(r) for r in broader_results
+                        ]
 
-                    if total_docs > len(docs):
-                        # Try with much higher ef_search to
-                        # force HNSW to return more results
-                        broader_results = self.zeusdb_index.search(
-                            vector=q_vec,
-                            filter=None,  # No filter for this fallback
-                            # Request up to k or total available
-                            top_k=min(k, total_docs),
-                            ef_search=max(500, total_docs * 3),  # Very high ef_search
-                            return_vector=False,
+                        # Merge results, avoiding duplicates
+                        existing_ids = {doc.id for doc in docs}
+                        for new_doc in broader_docs:
+                            if new_doc.id not in existing_ids and len(docs) < k:
+                                docs.append(new_doc)
+                                existing_ids.add(new_doc.id)
+
+                        logger.debug(
+                            "Broader search found additional results",
+                            operation="similarity_search",
+                            additional_results=len(docs) - len(results),
+                            final_count=len(docs),
                         )
 
-                        if len(broader_results) > len(docs):
-                            # We found more documents with broader search
-                            broader_docs = [
-                                self._zeusdb_result_to_document(r)
-                                for r in broader_results
-                            ]
+                    # LAST RESORT: If we still don't have enough results and there
+                    # are documents in the index, manually retrieve some documents
+                    if len(docs) < k and total_docs > len(docs):
+                        logger.debug(
+                            (
+                                "Still insufficient results, using manual "
+                                "retrieval fallback"
+                            ),
+                            operation="similarity_search",
+                            current_count=len(docs),
+                            target_k=k,
+                            total_available=total_docs,
+                        )
 
-                            # Merge results, avoiding duplicates
-                            existing_ids = {doc.id for doc in docs}
-                            for new_doc in broader_docs:
-                                if new_doc.id not in existing_ids and len(docs) < k:
-                                    docs.append(new_doc)
-                                    existing_ids.add(new_doc.id)
+                        # Get a list of available documents
+                        # Get more than needed
+                        available_docs = self.zeusdb_index.list(number=k * 2)
+                        existing_ids = {doc.id for doc in docs}
 
-                            logger.debug(
-                                "Broader search found additional results",
-                                operation="similarity_search",
-                                additional_results=len(docs) - len(results),
-                                final_count=len(docs),
-                            )
+                        for doc_id, metadata in available_docs:
+                            if len(docs) >= k:
+                                break
 
-                        # LAST RESORT: If we still don't have enough results and there
-                        # are documents in the index, manually retrieve some documents
-                        if len(docs) < k and total_docs > len(docs):
-                            logger.debug(
-                                (
-                                    "Still insufficient results, using manual "
-                                    "retrieval fallback"
-                                ),
-                                operation="similarity_search",
-                                current_count=len(docs),
-                                target_k=k,
-                                total_available=total_docs,
-                            )
-
-                            try:
-                                # Get a list of available documents
-                                # Get more than needed
-                                available_docs = self.zeusdb_index.list(number=k * 2)
-                                existing_ids = {doc.id for doc in docs}
-
-                                for doc_id, metadata in available_docs:
-                                    if len(docs) >= k:
-                                        break
-
-                                    if doc_id not in existing_ids:
-                                        # Get the full document
-                                        records = self.zeusdb_index.get_records(
-                                            doc_id, return_vector=False
-                                        )
-                                        if records:
-                                            record = records[0]
-                                            fallback_doc = (
-                                                self._zeusdb_result_to_document(  # noqa: E501
-                                                    {
-                                                        "id": record["id"],
-                                                        "metadata": record["metadata"],
-                                                        # High distance score
-                                                        # (low similarity)
-                                                        "score": 2.0,
-                                                    }
-                                                )
-                                            )
-                                            docs.append(fallback_doc)
-                                            existing_ids.add(doc_id)
-
-                                logger.debug(
-                                    "Manual retrieval added documents",
-                                    operation="similarity_search",
-                                    final_count=len(docs),
+                            if doc_id not in existing_ids:
+                                # Get the full document
+                                records = self.zeusdb_index.get_records(
+                                    doc_id, return_vector=False
                                 )
+                                if records:
+                                    record = records[0]
+                                    fallback_doc = self._zeusdb_result_to_document(
+                                        {
+                                            "id": record["id"],
+                                            "metadata": record["metadata"],
+                                            # High distance score
+                                            # (low similarity)
+                                            "score": 2.0,
+                                        }
+                                    )
+                                    docs.append(fallback_doc)
+                                    existing_ids.add(doc_id)
 
-                            except Exception as fallback_error:
-                                logger.debug(
-                                    "Manual retrieval fallback failed",
-                                    operation="similarity_search",
-                                    error=str(fallback_error),
-                                )
+                        logger.debug(
+                            "Manual retrieval added documents",
+                            operation="similarity_search",
+                            final_count=len(docs),
+                        )
 
-                search_ms = (perf_counter() - t1) * 1000
+            search_ms = (perf_counter() - t1) * 1000
 
-                logger.info(
-                    "Similarity search completed",
-                    operation="similarity_search",
-                    results_count=len(results),
-                    final_docs=len(docs),
-                    embed_ms=embed_ms,
-                    search_ms=search_ms,
-                    top_k=k,
-                )
+            logger.info(
+                "Similarity search completed",
+                operation="similarity_search",
+                results_count=len(results),
+                final_docs=len(docs),
+                embed_ms=embed_ms,
+                search_ms=search_ms,
+                top_k=k,
+            )
 
-                return docs
-
-            except Exception as e:
-                search_ms = (perf_counter() - t1) * 1000
-                logger.error(
-                    "ZeusDB similarity_search failed",
-                    operation="similarity_search",
-                    top_k=k,
-                    has_filter=has_filter,
-                    ef_search=ef_search,
-                    embed_ms=embed_ms,
-                    search_ms=search_ms,
-                    error=str(e),
-                    error_type=type(e).__name__,
-                    exc_info=True,
-                )
-                return []
+            return docs
 
     def similarity_search_with_score(
         self, query: str, k: int = 4, **kwargs: Any
@@ -856,55 +955,31 @@ class ZeusDBVectorStore(_LCVectorStore):
             embed_ms = (perf_counter() - t0) * 1000
 
             t1 = perf_counter()
-            try:
-                results = self.zeusdb_index.search(
-                    vector=q_vec,
-                    filter=kwargs.get("filter"),
-                    top_k=k,
-                    ef_search=kwargs.get("ef_search"),
-                    return_vector=False,
-                )
-                search_ms = (perf_counter() - t1) * 1000
+            results = self.zeusdb_index.search(
+                vector=q_vec,
+                filter=kwargs.get("filter"),
+                top_k=k,
+                ef_search=kwargs.get("ef_search"),
+                return_vector=False,
+            )
+            search_ms = (perf_counter() - t1) * 1000
 
-                out: List[Tuple[Document, float]] = []
-                for r in results:
-                    out.append(
-                        (self._zeusdb_result_to_document(r), float(r.get("score", 0.0)))
-                    )
-
-                logger.info(
-                    "Similarity search with score completed",
-                    operation="similarity_search_with_score",
-                    results_count=len(results),
-                    embed_ms=embed_ms,
-                    search_ms=search_ms,
-                    top_k=k,
+            out: List[Tuple[Document, float]] = []
+            for r in results:
+                out.append(
+                    (self._zeusdb_result_to_document(r), float(r.get("score", 0.0)))
                 )
 
-                return out
+            logger.info(
+                "Similarity search with score completed",
+                operation="similarity_search_with_score",
+                results_count=len(results),
+                embed_ms=embed_ms,
+                search_ms=search_ms,
+                top_k=k,
+            )
 
-            except Exception as e:
-                search_ms = (perf_counter() - t1) * 1000
-                logger.error(
-                    "ZeusDB similarity_search_with_score failed",
-                    operation="similarity_search_with_score",
-                    top_k=k,
-                    has_filter=kwargs.get("filter") is not None,
-                    embed_ms=embed_ms,
-                    search_ms=search_ms,
-                    error=str(e),
-                    error_type=type(e).__name__,
-                    exc_info=True,
-                )
-                return []
-
-    def similarity_search_with_relevance_scores(
-        self, query: str, k: int = 4, **kwargs: Any
-    ) -> List[Tuple[Document, float]]:
-        """Return docs and normalized relevance scores in [0, 1]."""
-        rel_fn = self._select_relevance_score_fn()
-        pairs = self.similarity_search_with_score(query, k=k, **kwargs)
-        return [(doc, rel_fn(raw_distance)) for doc, raw_distance in pairs]
+            return out
 
     def similarity_search_by_vector(
         self,
@@ -927,44 +1002,32 @@ class ZeusDBVectorStore(_LCVectorStore):
 
         with operation_context("similarity_search_by_vector", top_k=k):
             t0 = perf_counter()
-            try:
-                results = self.zeusdb_index.search(
-                    vector=vec,
-                    filter=kwargs.get("filter"),
-                    top_k=k,
-                    ef_search=kwargs.get("ef_search"),
-                    return_vector=False,
-                )
-                search_ms = (perf_counter() - t0) * 1000
+            results = self.zeusdb_index.search(
+                vector=vec,
+                filter=kwargs.get("filter"),
+                top_k=k,
+                ef_search=kwargs.get("ef_search"),
+                return_vector=False,
+            )
+            search_ms = (perf_counter() - t0) * 1000
 
-                docs = [self._zeusdb_result_to_document(r) for r in results]
+            docs = [self._zeusdb_result_to_document(r) for r in results]
 
-                logger.info(
-                    "Similarity search by vector completed",
-                    operation="similarity_search_by_vector",
-                    results_count=len(results),
-                    search_ms=search_ms,
-                    top_k=k,
-                )
+            logger.info(
+                "Similarity search by vector completed",
+                operation="similarity_search_by_vector",
+                results_count=len(results),
+                search_ms=search_ms,
+                top_k=k,
+            )
 
-                return docs
-
-            except Exception as e:
-                search_ms = (perf_counter() - t0) * 1000
-                logger.error(
-                    "ZeusDB similarity_search_by_vector failed",
-                    operation="similarity_search_by_vector",
-                    top_k=k,
-                    has_filter=kwargs.get("filter") is not None,
-                    search_ms=search_ms,
-                    error=str(e),
-                    error_type=type(e).__name__,
-                    exc_info=True,
-                )
-                return []
+            return docs
 
     def get_by_ids(self, ids: Sequence[str]) -> List[Document]:
-        """Get documents by IDs, preserving the input order."""
+        """Get documents by IDs, preserving the input order.
+
+        Each id passes through `str()`.
+        """
         if not ids:
             return []
 
@@ -972,8 +1035,9 @@ class ZeusDBVectorStore(_LCVectorStore):
             "Getting documents by IDs", operation="get_by_ids", id_count=len(ids)
         )
 
+        str_ids = [str(i) for i in ids]
         try:
-            records = self.zeusdb_index.get_records(list(ids), return_vector=False)
+            records = self.zeusdb_index.get_records(str_ids, return_vector=False)
         except Exception as e:
             logger.error(
                 "ZeusDB get_by_ids failed",
@@ -983,7 +1047,7 @@ class ZeusDBVectorStore(_LCVectorStore):
                 error_type=type(e).__name__,
                 exc_info=True,
             )
-            return []
+            raise
 
         by_id: Dict[str, Document] = {}
         for rec in records:
@@ -1006,7 +1070,10 @@ class ZeusDBVectorStore(_LCVectorStore):
         return result_docs
 
     def delete(self, ids: Optional[List[str]] = None, **kwargs: Any) -> Optional[bool]:
-        """Delete documents by IDs."""
+        """Delete documents by IDs.
+
+        Each id passes through `str()`.
+        """
         if not ids:
             return False
 
@@ -1015,7 +1082,7 @@ class ZeusDBVectorStore(_LCVectorStore):
         success_count = 0
         for did in ids:
             try:
-                res = self.zeusdb_index.remove_point(did)
+                res = self.zeusdb_index.remove_point(str(did))
                 if bool(res):
                     success_count += 1
             except Exception as e:
@@ -1076,111 +1143,93 @@ class ZeusDBVectorStore(_LCVectorStore):
             embed_ms = (perf_counter() - t0) * 1000
 
             t1 = perf_counter()
-            try:
-                results = self.zeusdb_index.search(
-                    vector=q_vec,
-                    filter=kwargs.get("filter"),
-                    top_k=fetch_k,
-                    ef_search=kwargs.get("ef_search"),
-                    return_vector=True,
+            results = self.zeusdb_index.search(
+                vector=q_vec,
+                filter=kwargs.get("filter"),
+                top_k=fetch_k,
+                ef_search=kwargs.get("ef_search"),
+                return_vector=True,
+            )
+            search_ms = (perf_counter() - t1) * 1000
+
+            candidates: List[Tuple[Document, float, Optional[List[float]]]] = []
+            for r in results:
+                doc = self._zeusdb_result_to_document(r)
+                raw_distance = float(r.get("score", 0.0))
+                vector = r.get("vector")
+                candidates.append((doc, raw_distance, vector))
+
+            if len(candidates) <= k:
+                logger.debug(
+                    "MMR search: candidates <= k, returning all",
+                    operation="mmr_search",
+                    candidates_count=len(candidates),
+                    requested_k=k,
                 )
-                search_ms = (perf_counter() - t1) * 1000
+                return [d for d, _, _ in candidates]
 
-                candidates: List[Tuple[Document, float, Optional[List[float]]]] = []
-                for r in results:
-                    doc = self._zeusdb_result_to_document(r)
-                    raw_distance = float(r.get("score", 0.0))
-                    vector = r.get("vector")
-                    candidates.append((doc, raw_distance, vector))
+            # MMR selection algorithm with proper diversity scoring
+            t2 = perf_counter()
+            rel_fn = self._select_relevance_score_fn()
+            selected: List[Tuple[Document, List[float]]] = []
+            remaining = candidates.copy()
 
-                if len(candidates) <= k:
-                    logger.debug(
-                        "MMR search: candidates <= k, returning all",
-                        operation="mmr_search",
-                        candidates_count=len(candidates),
-                        requested_k=k,
-                    )
-                    return [d for d, _, _ in candidates]
+            # Seed with best by relevance (lowest distance)
+            best_doc, _, best_vec = min(remaining, key=lambda ds: ds[1])
+            if best_vec is None:
+                best_vec = self._embed_doc_text(best_doc.page_content)
+            selected.append((best_doc, best_vec))
+            remaining = [(d, s, v) for d, s, v in remaining if d.id != best_doc.id]
 
-                # MMR selection algorithm with proper diversity scoring
-                t2 = perf_counter()
-                rel_fn = self._select_relevance_score_fn()
-                selected: List[Tuple[Document, List[float]]] = []
-                remaining = candidates.copy()
+            while len(selected) < k and remaining:
+                scores: List[Tuple[Document, float]] = []
+                for doc, raw_distance, doc_vec in remaining:
+                    sim = rel_fn(raw_distance)  # [0,1]
 
-                # Seed with best by relevance (lowest distance)
-                best_doc, _, best_vec = min(remaining, key=lambda ds: ds[1])
+                    if doc_vec is None:
+                        doc_vec = self._embed_doc_text(doc.page_content)
+
+                    # Diversity: min cosine distance to any already selected doc,
+                    # normalize [0,2] -> [0,1]
+                    min_div01 = float("inf")
+                    for _, sel_vec in selected:
+                        div = self._cosine_distance(doc_vec, sel_vec)  # [0,2]
+                        div01 = div * 0.5
+                        if div01 < min_div01:
+                            min_div01 = div01
+
+                    mmr = lambda_mult * sim + (1.0 - lambda_mult) * min_div01
+                    scores.append((doc, mmr))
+
+                # Pick highest MMR
+                best_doc, _ = max(scores, key=lambda dm: dm[1])
+                best_vec = None
+                for d, _, v in remaining:
+                    if d.id == best_doc.id:
+                        best_vec = v
+                        break
                 if best_vec is None:
                     best_vec = self._embed_doc_text(best_doc.page_content)
+
                 selected.append((best_doc, best_vec))
                 remaining = [(d, s, v) for d, s, v in remaining if d.id != best_doc.id]
 
-                while len(selected) < k and remaining:
-                    scores: List[Tuple[Document, float]] = []
-                    for doc, raw_distance, doc_vec in remaining:
-                        sim = rel_fn(raw_distance)  # [0,1]
+            mmr_ms = (perf_counter() - t2) * 1000
+            result_docs = [doc for doc, _ in selected]
 
-                        if doc_vec is None:
-                            doc_vec = self._embed_doc_text(doc.page_content)
+            logger.info(
+                "MMR search completed",
+                operation="mmr_search",
+                results_count=len(result_docs),
+                candidates_count=len(candidates),
+                embed_ms=embed_ms,
+                search_ms=search_ms,
+                mmr_ms=mmr_ms,
+                top_k=k,
+                fetch_k=fetch_k,
+            )
 
-                        # Diversity: min cosine distance to any already selected doc,
-                        # normalize [0,2] -> [0,1]
-                        min_div01 = float("inf")
-                        for _, sel_vec in selected:
-                            div = self._cosine_distance(doc_vec, sel_vec)  # [0,2]
-                            div01 = div * 0.5
-                            if div01 < min_div01:
-                                min_div01 = div01
-
-                        mmr = lambda_mult * sim + (1.0 - lambda_mult) * min_div01
-                        scores.append((doc, mmr))
-
-                    # Pick highest MMR
-                    best_doc, _ = max(scores, key=lambda dm: dm[1])
-                    best_vec = None
-                    for d, _, v in remaining:
-                        if d.id == best_doc.id:
-                            best_vec = v
-                            break
-                    if best_vec is None:
-                        best_vec = self._embed_doc_text(best_doc.page_content)
-
-                    selected.append((best_doc, best_vec))
-                    remaining = [
-                        (d, s, v) for d, s, v in remaining if d.id != best_doc.id
-                    ]
-
-                mmr_ms = (perf_counter() - t2) * 1000
-                result_docs = [doc for doc, _ in selected]
-
-                logger.info(
-                    "MMR search completed",
-                    operation="mmr_search",
-                    results_count=len(result_docs),
-                    candidates_count=len(candidates),
-                    embed_ms=embed_ms,
-                    search_ms=search_ms,
-                    mmr_ms=mmr_ms,
-                    top_k=k,
-                    fetch_k=fetch_k,
-                )
-
-                return result_docs
-
-            except Exception as e:
-                search_ms = (perf_counter() - t1) * 1000
-                logger.error(
-                    "ZeusDB MMR search failed",
-                    operation="mmr_search",
-                    top_k=k,
-                    fetch_k=fetch_k,
-                    embed_ms=embed_ms,
-                    search_ms=search_ms,
-                    error=str(e),
-                    error_type=type(e).__name__,
-                    exc_info=True,
-                )
-                return []
+            return result_docs
 
     def max_marginal_relevance_search_by_vector(
         self,
@@ -1212,100 +1261,83 @@ class ZeusDBVectorStore(_LCVectorStore):
 
         with operation_context("mmr_search_by_vector", top_k=k, fetch_k=fetch_k):
             t0 = perf_counter()
-            try:
-                results = self.zeusdb_index.search(
-                    vector=vec,
-                    filter=kwargs.get("filter"),
-                    top_k=fetch_k,
-                    ef_search=kwargs.get("ef_search"),
-                    return_vector=True,
-                )
-                search_ms = (perf_counter() - t0) * 1000
+            results = self.zeusdb_index.search(
+                vector=vec,
+                filter=kwargs.get("filter"),
+                top_k=fetch_k,
+                ef_search=kwargs.get("ef_search"),
+                return_vector=True,
+            )
+            search_ms = (perf_counter() - t0) * 1000
 
-                candidates: List[Tuple[Document, float, Optional[List[float]]]] = []
-                for r in results:
-                    doc = self._zeusdb_result_to_document(r)
-                    raw_distance = float(r.get("score", 0.0))
-                    vector = r.get("vector")
-                    candidates.append((doc, raw_distance, vector))
+            candidates: List[Tuple[Document, float, Optional[List[float]]]] = []
+            for r in results:
+                doc = self._zeusdb_result_to_document(r)
+                raw_distance = float(r.get("score", 0.0))
+                vector = r.get("vector")
+                candidates.append((doc, raw_distance, vector))
 
-                if len(candidates) <= k:
-                    return [d for d, _, _ in candidates]
+            if len(candidates) <= k:
+                return [d for d, _, _ in candidates]
 
-                # MMR selection algorithm
-                t1 = perf_counter()
-                rel_fn = self._select_relevance_score_fn()
-                selected: List[Tuple[Document, List[float]]] = []
-                remaining = candidates.copy()
+            # MMR selection algorithm
+            t1 = perf_counter()
+            rel_fn = self._select_relevance_score_fn()
+            selected: List[Tuple[Document, List[float]]] = []
+            remaining = candidates.copy()
 
-                # Seed with best by relevance
-                best_doc, _, best_vec = min(remaining, key=lambda ds: ds[1])
+            # Seed with best by relevance
+            best_doc, _, best_vec = min(remaining, key=lambda ds: ds[1])
+            if best_vec is None:
+                best_vec = self._embed_doc_text(best_doc.page_content)
+            selected.append((best_doc, best_vec))
+            remaining = [(d, s, v) for d, s, v in remaining if d.id != best_doc.id]
+
+            while len(selected) < k and remaining:
+                scores: List[Tuple[Document, float]] = []
+                for doc, raw_distance, doc_vec in remaining:
+                    sim = rel_fn(raw_distance)
+
+                    if doc_vec is None:
+                        doc_vec = self._embed_doc_text(doc.page_content)
+
+                    min_div01 = float("inf")
+                    for _, sel_vec in selected:
+                        div = self._cosine_distance(doc_vec, sel_vec)
+                        div01 = div * 0.5
+                        if div01 < min_div01:
+                            min_div01 = div01
+
+                    mmr = lambda_mult * sim + (1.0 - lambda_mult) * min_div01
+                    scores.append((doc, mmr))
+
+                best_doc, _ = max(scores, key=lambda dm: dm[1])
+                best_vec = None
+                for d, _, v in remaining:
+                    if d.id == best_doc.id:
+                        best_vec = v
+                        break
                 if best_vec is None:
                     best_vec = self._embed_doc_text(best_doc.page_content)
+
                 selected.append((best_doc, best_vec))
                 remaining = [(d, s, v) for d, s, v in remaining if d.id != best_doc.id]
 
-                while len(selected) < k and remaining:
-                    scores: List[Tuple[Document, float]] = []
-                    for doc, raw_distance, doc_vec in remaining:
-                        sim = rel_fn(raw_distance)
+            mmr_ms = (perf_counter() - t1) * 1000
+            result_docs = [doc for doc, _ in selected]
 
-                        if doc_vec is None:
-                            doc_vec = self._embed_doc_text(doc.page_content)
+            logger.info(
+                "MMR search by vector completed",
+                operation="mmr_search_by_vector",
+                results_count=len(result_docs),
+                candidates_count=len(candidates),
+                search_ms=search_ms,
+                mmr_ms=mmr_ms,
+                top_k=k,
+                fetch_k=fetch_k,
+            )
 
-                        min_div01 = float("inf")
-                        for _, sel_vec in selected:
-                            div = self._cosine_distance(doc_vec, sel_vec)
-                            div01 = div * 0.5
-                            if div01 < min_div01:
-                                min_div01 = div01
-
-                        mmr = lambda_mult * sim + (1.0 - lambda_mult) * min_div01
-                        scores.append((doc, mmr))
-
-                    best_doc, _ = max(scores, key=lambda dm: dm[1])
-                    best_vec = None
-                    for d, _, v in remaining:
-                        if d.id == best_doc.id:
-                            best_vec = v
-                            break
-                    if best_vec is None:
-                        best_vec = self._embed_doc_text(best_doc.page_content)
-
-                    selected.append((best_doc, best_vec))
-                    remaining = [
-                        (d, s, v) for d, s, v in remaining if d.id != best_doc.id
-                    ]
-
-                mmr_ms = (perf_counter() - t1) * 1000
-                result_docs = [doc for doc, _ in selected]
-
-                logger.info(
-                    "MMR search by vector completed",
-                    operation="mmr_search_by_vector",
-                    results_count=len(result_docs),
-                    candidates_count=len(candidates),
-                    search_ms=search_ms,
-                    mmr_ms=mmr_ms,
-                    top_k=k,
-                    fetch_k=fetch_k,
-                )
-
-                return result_docs
-
-            except Exception as e:
-                search_ms = (perf_counter() - t0) * 1000
-                logger.error(
-                    "ZeusDB MMR search by vector failed",
-                    operation="mmr_search_by_vector",
-                    top_k=k,
-                    fetch_k=fetch_k,
-                    search_ms=search_ms,
-                    error=str(e),
-                    error_type=type(e).__name__,
-                    exc_info=True,
-                )
-                return []
+            return result_docs
 
     # -------------------------------------------------------------------------
     # Factory methods
@@ -1413,7 +1445,11 @@ class ZeusDBVectorStore(_LCVectorStore):
         zeusdb_index: Optional[Any] = None,
         **kwargs: Any,
     ) -> "ZeusDBVectorStore":
-        """Create VectorStore from Documents."""
+        """Create VectorStore from Documents.
+
+        Each document takes its id from `ids` where given, and otherwise its
+        own id, or a new UUID where it has none.
+        """
         logger.info(
             "Creating ZeusDB VectorStore from documents",
             operation="from_documents",
@@ -1424,10 +1460,9 @@ class ZeusDBVectorStore(_LCVectorStore):
         texts = [d.page_content for d in documents]
         metadatas = [dict(d.metadata or {}) for d in documents]
 
-        if all(d.id is not None for d in documents):
-            ids_arg: Optional[List[str]] = [str(d.id) for d in documents]
-        else:
-            ids_arg = None
+        ids_arg = kwargs.pop("ids", None)
+        if ids_arg is None:
+            ids_arg = [d.id for d in documents]
 
         return cls.from_texts(
             texts=texts,
@@ -1472,14 +1507,6 @@ class ZeusDBVectorStore(_LCVectorStore):
         """Async version of similarity_search_with_score."""
         return await run_in_executor(
             None, self.similarity_search_with_score, query, k=k, **kwargs
-        )
-
-    async def asimilarity_search_with_relevance_scores(
-        self, query: str, k: int = 4, **kwargs: Any
-    ) -> List[Tuple[Document, float]]:
-        """Async version of similarity_search_with_relevance_scores."""
-        return await run_in_executor(
-            None, self.similarity_search_with_relevance_scores, query, k=k, **kwargs
         )
 
     async def asimilarity_search_by_vector(
@@ -1605,15 +1632,19 @@ class ZeusDBVectorStore(_LCVectorStore):
             return {}
 
     def save_index(self, path: str) -> bool:
-        """Save ZeusDB index to disk with complete state preservation."""
+        """Save ZeusDB index to disk with complete state preservation.
+
+        Returns:
+            True once the index is saved.
+
+        Raises:
+            RuntimeError: Where ZeusDB refuses the save. The message gives
+                ZeusDB's reason.
+        """
         logger.info("Saving ZeusDB index", operation="save_index", path=path)
 
         try:
             self.zeusdb_index.save(path)
-            logger.info(
-                "ZeusDB index saved successfully", operation="save_index", path=path
-            )
-            return True
         except Exception as e:
             logger.error(
                 "Failed to save ZeusDB index",
@@ -1623,7 +1654,11 @@ class ZeusDBVectorStore(_LCVectorStore):
                 error_type=type(e).__name__,
                 exc_info=True,
             )
-            return False
+            raise
+        logger.info(
+            "ZeusDB index saved successfully", operation="save_index", path=path
+        )
+        return True
 
     @classmethod
     def load_index(
@@ -1835,7 +1870,7 @@ def is_langchain_available() -> bool:
 
 def get_langchain_requirements() -> List[str]:
     """Package requirements for LangChain integration."""
-    return ["langchain-core>=0.3.74,<0.4"]
+    return ["langchain-core>=1.3.3,<2.0.0"]
 
 
 def create_zeusdb_vectorstore(
