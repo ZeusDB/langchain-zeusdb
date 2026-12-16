@@ -1,270 +1,281 @@
-name: release
-run-name: Release ${{ inputs.working-directory }} by @${{ github.actor }}
+# This workflow builds the sdist and the wheel of libs/zeusdb, checks them,
+# and publishes them to PyPI with trusted publishing.
+#
+# A push of a tag libs/zeusdb/v<version> builds, checks and publishes, then
+# creates the GitHub release for the tag with the wheel and the sdist. A
+# manual run builds and checks, and publishes nothing.
+#
+# The tag, pyproject.toml, langchain_zeusdb/__init__.py and uv.lock must give
+# one version. The build tools come from .github/requirements/build.txt.
+#
+# PyPI's trusted publisher record for langchain-zeusdb names this file and the
+# environment pypi.
+name: Release
+
 on:
-  workflow_call:
-    inputs:
-      working-directory:
-        required: true
-        type: string
-        description: "From which folder this pipeline executes"
+  push:
+    tags:
+      - 'libs/zeusdb/v*'
   workflow_dispatch:
-    inputs:
-      working-directory:
-        required: true
-        type: string
-        default: 'libs/zeusdb'
-      dangerous-nonmaster-release:
-        required: false
-        type: boolean
-        default: false
-        description: "Release from a non-master branch (danger!)"
+
+permissions:
+  contents: read
 
 env:
-  PYTHON_VERSION: "3.11"
-  UV_FROZEN: "true"
-  UV_NO_SYNC: "true"
+  # uv, and the SHA-256 GitHub publishes for uv-x86_64-unknown-linux-gnu.tar.gz
+  # at that version.
+  PINNED_UV_VERSION: "0.13.13"
+  PINNED_UV_SHA256_LINUX: f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9
+  # The CPython build uv installs for the build job, as uv names it.
+  PINNED_CPYTHON_LINUX: cpython-3.13.18-linux-x86_64-gnu
+  UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main' || inputs.dangerous-nonmaster-release
+    name: Build and check
     runs-on: ubuntu-latest
-
-    outputs:
-      pkg-name: ${{ steps.check-version.outputs.pkg-name }}
-      version: ${{ steps.check-version.outputs.version }}
-
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: libs/zeusdb
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python + uv
-        uses: "./.github/actions/uv_setup"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
+          persist-credentials: false
 
-      # We want to keep this build stage *separate* from the release stage,
-      # so that there's no sharing of permissions between them.
-      # The release stage has trusted publishing and GitHub repo contents write access,
-      # and we want to keep the scope of that access limited just to the release job.
-      # Otherwise, a malicious `build` step (e.g. via a compromised dependency)
-      # could get access to our GitHub or PyPI credentials.
-      #
-      # Per the trusted publishing GitHub Action:
-      # > It is strongly advised to separate jobs for building [...]
-      # > from the publish job.
-      # https://github.com/pypa/gh-action-pypi-publish#non-goals
-      - name: Build project for distribution
-        run: uv build
-        working-directory: ${{ inputs.working-directory }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.PINNED_UV_VERSION }}
+          checksum: ${{ env.PINNED_UV_SHA256_LINUX }}
+          enable-cache: false
 
-      - name: Upload build
-        uses: actions/upload-artifact@v4
+      - name: Install the build tools
+        run: |
+          uv venv "$RUNNER_TEMP/tools" --python "$PINNED_CPYTHON_LINUX"
+          uv pip install --python "$RUNNER_TEMP/tools" --require-hashes --only-binary :all: --no-deps -r "$GITHUB_WORKSPACE/.github/requirements/build.txt"
+
+      - name: Check that the declared versions agree
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          "$RUNNER_TEMP/tools/bin/python" - <<'PY'
+          import os, pathlib, re, sys, tomllib
+          from packaging.version import InvalidVersion, Version
+
+          TAG_PREFIX = "libs/zeusdb/v"
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          def read(path):
+              return pathlib.Path(path).read_text(encoding="utf-8")
+
+          declared = {"pyproject.toml": tomllib.loads(read("pyproject.toml"))["project"]["version"]}
+          found = re.search(r'^__version__ = "([^"]+)"$', read("langchain_zeusdb/__init__.py"), re.MULTILINE)
+          if found is None:
+              fail("langchain_zeusdb/__init__.py declares no version")
+          declared["langchain_zeusdb/__init__.py"] = found.group(1)
+          locked = [package for package in tomllib.loads(read("uv.lock"))["package"]
+                    if package["name"] == "langchain-zeusdb" and package.get("source") == {"editable": "."}]
+          if len(locked) != 1:
+              fail("uv.lock records no single entry for langchain-zeusdb")
+          declared["uv.lock"] = locked[0]["version"]
+          if os.environ["REF_TYPE"] == "tag":
+              ref_name = os.environ["REF_NAME"]
+              if not ref_name.startswith(TAG_PREFIX):
+                  fail(f"tag {ref_name} does not start with {TAG_PREFIX}")
+              declared[f"tag {ref_name}"] = ref_name[len(TAG_PREFIX):]
+
+          for source, text in declared.items():
+              try:
+                  version = Version(text)
+              except InvalidVersion:
+                  fail(f"{source} declares {text!r}, which is not a PEP 440 version")
+              if str(version) != text:
+                  fail(f"{source} declares {text!r}, which is not the canonical spelling {str(version)!r}")
+              if version.local is not None:
+                  fail(f"{source} declares {text!r}, which carries a local label PyPI rejects")
+          width = max(len(source) for source in declared)
+          for source, text in declared.items():
+              print(f"{source:{width}}  {text}")
+          if len(set(declared.values())) != 1:
+              fail("the declared versions disagree: "
+                   + ", ".join(f"{source} says {text}" for source, text in declared.items()))
+          PY
+
+      - name: Build the sdist and the wheel
+        run: |
+          "$RUNNER_TEMP/tools/bin/python" -m hatchling build
+
+      - name: Record the SHA-256 digest of each file
+        run: |
+          set -euo pipefail
+          mkdir -p digests
+          cd dist
+          sha256sum -- * > ../digests/SHA256SUMS
+          cat ../digests/SHA256SUMS
+
+      - name: Check what dist and the wheel hold
+        run: |
+          "$RUNNER_TEMP/tools/bin/python" - <<'PY'
+          import pathlib, sys, tomllib, zipfile
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          version = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          wheel = f"langchain_zeusdb-{version}-py3-none-any.whl"
+          sdist = f"langchain_zeusdb-{version}.tar.gz"
+          found = sorted(path.name for path in pathlib.Path("dist").iterdir())
+          if found != sorted([wheel, sdist]):
+              fail(f"dist holds {found}, where {sorted([wheel, sdist])} are expected")
+          with zipfile.ZipFile(pathlib.Path("dist") / wheel) as archive:
+              roots = sorted({entry.split("/", 1)[0] for entry in archive.namelist()})
+          expected = ["langchain_zeusdb", f"langchain_zeusdb-{version}.dist-info"]
+          if roots != expected:
+              fail(f"{wheel} holds {roots} at its root, where {expected} are expected")
+          print(f"dist holds {wheel} and {sdist}")
+          print(f"{wheel} holds {' and '.join(roots)} at its root")
+          PY
+
+      - name: Check the metadata with twine
+        run: |
+          "$RUNNER_TEMP/tools/bin/twine" check --strict dist/*
+
+      - name: Install and import the built wheel
+        run: |
+          uv venv "$RUNNER_TEMP/smoke" --python "$PINNED_CPYTHON_LINUX"
+          uv pip install --python "$RUNNER_TEMP/smoke" dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/smoke/bin/python" - <<'PY'
+          import importlib.metadata as metadata
+          import pathlib
+          import sys
+          import sysconfig
+
+          import langchain_zeusdb
+          from langchain_core.vectorstores import VectorStore
+          from langchain_zeusdb import vectorstores
+          from zeusdb import VectorDatabase
+          from zeusdb.logging_config import get_logger, operation_context
+
+          site_packages = pathlib.Path(sysconfig.get_paths()["purelib"]).resolve()
+          location = pathlib.Path(langchain_zeusdb.__file__).resolve()
+          if site_packages not in location.parents:
+              sys.exit(f"langchain_zeusdb loads from {location}, outside {site_packages}")
+          for name in langchain_zeusdb.__all__:
+              getattr(langchain_zeusdb, name)
+          if not vectorstores.LANGCHAIN_AVAILABLE:
+              sys.exit("langchain_zeusdb reports langchain-core as unavailable")
+          if not issubclass(langchain_zeusdb.ZeusDBVectorStore, VectorStore):
+              sys.exit("ZeusDBVectorStore is not a LangChain VectorStore")
+          for distribution in ("langchain-zeusdb", "langchain-core", "zeusdb", "zeusdb-vector-database"):
+              print(distribution, metadata.version(distribution))
+          print(f"langchain_zeusdb loads from {location}")
+          print("resolved every name in __all__, VectorStore, VectorDatabase, get_logger and operation_context")
+          PY
+
+      - name: Upload the distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
-          path: ${{ inputs.working-directory }}/dist/
+          path: libs/zeusdb/dist
 
-      - name: Check Version
-        id: check-version
-        shell: python
-        working-directory: ${{ inputs.working-directory }}
-        run: |
-          import os
-          import tomllib
-          with open("pyproject.toml", "rb") as f:
-              data = tomllib.load(f)
-          pkg_name = data["project"]["name"]
-          version = data["project"]["version"]
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"pkg-name={pkg_name}\n")
-              f.write(f"version={version}\n")
-
-  test-pypi-publish:
-    needs:
-      - build
-    uses:
-      ./.github/workflows/_test_release.yml
-    permissions: write-all
-    with:
-      working-directory: ${{ inputs.working-directory }}
-      dangerous-nonmaster-release: ${{ inputs.dangerous-nonmaster-release }}
-    secrets: inherit
-
-  pre-release-checks:
-    needs:
-      - build
-      - test-pypi-publish
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      # We explicitly *don't* set up caching here. This ensures our tests are
-      # maximally sensitive to catching breakage.
-      #
-      # For example, here's a way that caching can cause a falsely-passing test:
-      # - Make the langchain package manifest no longer list a dependency package
-      #   as a requirement. This means it won't be installed by `pip install`,
-      #   and attempting to use it would cause a crash.
-      # - That dependency used to be required, so it may have been cached.
-      #   When restoring the venv packages from cache, that dependency gets included.
-      # - Tests pass, because the dependency is present even though it wasn't specified.
-      # - The package is published, and it breaks on the missing dependency when
-      #   used in the real world.
-
-      - name: Set up Python + uv
-        uses: "./.github/actions/uv_setup"
-        id: setup-python
+      - name: Upload the digests recorded at build time
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
+          name: digests
+          path: libs/zeusdb/digests
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: ${{ inputs.working-directory }}/dist/
-
-      - name: Import dist package
-        shell: bash
-        working-directory: ${{ inputs.working-directory }}
-        env:
-          PKG_NAME: ${{ needs.build.outputs.pkg-name }}
-          VERSION: ${{ needs.build.outputs.version }}
-        # Here we use:
-        # - The default regular PyPI index as the *primary* index, meaning 
-        #   that it takes priority (https://pypi.org/simple)
-        # - The test PyPI index as an extra index, so that any dependencies that
-        #   are not found on test PyPI can be resolved and installed anyway.
-        #   (https://test.pypi.org/simple). This will include the PKG_NAME==VERSION
-        #   package because VERSION will not have been uploaded to regular PyPI yet.
-        # - attempt install again after 5 seconds if it fails because there is
-        #   sometimes a delay in availability on test pypi
-        run: |
-          uv venv
-          VIRTUAL_ENV=.venv uv pip install dist/*.whl
-
-          # Replace all dashes in the package name with underscores,
-          # since that's how Python imports packages with dashes in the name.
-          IMPORT_NAME="$(echo "$PKG_NAME" | sed s/-/_/g)"
-
-          uv run python -c "import $IMPORT_NAME; print(dir($IMPORT_NAME))"
-
-      - name: Import test dependencies
-        run: uv sync --group test
-        working-directory: ${{ inputs.working-directory }}
-
-      # Overwrite the local version of the package with the built version
-      - name: Import published package (again)
-        working-directory: ${{ inputs.working-directory }}
-        shell: bash
-        env:
-          PKG_NAME: ${{ needs.build.outputs.pkg-name }}
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          VIRTUAL_ENV=.venv uv pip install dist/*.whl
-
-      - name: Run unit tests
-        run: make tests
-        working-directory: ${{ inputs.working-directory }}
-
-      - name: Run integration tests
-        env:
-          PARTNER_API_KEY: ${{ secrets.PARTNER_API_KEY }}
-        run: |
-          uv sync --group test --group test_integration
-          make integration_tests
-        working-directory: ${{ inputs.working-directory }}
-
-      - name: Get minimum versions
-        working-directory: ${{ inputs.working-directory }}
-        id: min-version
-        run: |
-          VIRTUAL_ENV=.venv uv pip install packaging requests
-          python_version="$(uv run python --version | awk '{print $2}')"
-          min_versions="$(uv run python $GITHUB_WORKSPACE/.github/scripts/get_min_versions.py pyproject.toml release $python_version)"
-          echo "min-versions=$min_versions" >> "$GITHUB_OUTPUT"
-          echo "min-versions=$min_versions"
-
-      - name: Run unit tests with minimum dependency versions
-        if: ${{ steps.min-version.outputs.min-versions != '' }}
-        env:
-          MIN_VERSIONS: ${{ steps.min-version.outputs.min-versions }}
-        run: |
-          VIRTUAL_ENV=.venv uv pip install $MIN_VERSIONS
-          make tests
-        working-directory: ${{ inputs.working-directory }}
-
-  publish:
-    needs:
-      - build
-      - test-pypi-publish
-      - pre-release-checks
+  publish-pypi:
+    name: Publish to PyPI
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/libs/zeusdb/v') }}
+    needs: build
     permissions:
-      # This permission is used for trusted publishing:
-      # https://blog.pypi.org/posts/2023-04-20-introducing-trusted-publishers/
-      #
-      # Trusted publishing has to also be configured on PyPI for each package:
-      # https://docs.pypi.org/trusted-publishers/adding-a-publisher/
       id-token: write
-
-    defaults:
-      run:
-        working-directory: ${{ inputs.working-directory }}
-
+      attestations: write
+    environment:
+      name: pypi
+      url: https://pypi.org/project/langchain-zeusdb/
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python + uv
-        uses: "./.github/actions/uv_setup"
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - uses: actions/download-artifact@v4
+      - name: Download the distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
-          path: ${{ inputs.working-directory }}/dist/
+          path: dist
 
-      - name: Publish package distributions to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Download the digests recorded at build time
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          packages-dir: ${{ inputs.working-directory }}/dist/
-          verbose: true
-          print-hash: true
-          # Temp workaround since attestations are on by default as of gh-action-pypi-publish v1\.11\.0
-          attestations: false
+          name: digests
+          path: digests
 
-  mark-release:
-    needs:
-      - build
-      - test-pypi-publish
-      - pre-release-checks
-      - publish
+      - name: Check each file against its digest from the build
+        run: |
+          set -euo pipefail
+          cat digests/SHA256SUMS
+          expected=$(wc -l < digests/SHA256SUMS)
+          actual=$(ls -1 dist | wc -l)
+          if [ "$expected" -ne "$actual" ]; then
+            echo "::error::dist holds $actual files, where the build recorded $expected digests."
+            exit 1
+          fi
+          cd dist
+          sha256sum --check --strict ../digests/SHA256SUMS
+
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'dist/*'
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          attestations: true
+
+  github-release:
+    name: Create the GitHub release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/libs/zeusdb/v') }}
+    needs: publish-pypi
     permissions:
-      # This permission is needed by `ncipollo/release-action` to
-      # create the GitHub release.
       contents: write
-
-    defaults:
-      run:
-        working-directory: ${{ inputs.working-directory }}
-
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python + uv
-        uses: "./.github/actions/uv_setup"
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - uses: actions/download-artifact@v4
+      - name: Download the distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
-          path: ${{ inputs.working-directory }}/dist/
+          path: dist
 
-      - name: Create Release
-        uses: ncipollo/release-action@v1
+      - name: Download the digests recorded at build time
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifacts: "dist/*"
-          token: ${{ secrets.GITHUB_TOKEN }}
-          draft: false
-          generateReleaseNotes: true
-          tag: ${{ inputs.working-directory }}/v${{ needs.build.outputs.version }}
-          commit: ${{ github.sha }}
+          name: digests
+          path: digests
+
+      - name: Check each file against its digest from the build
+        run: |
+          set -euo pipefail
+          cat digests/SHA256SUMS
+          expected=$(wc -l < digests/SHA256SUMS)
+          actual=$(ls -1 dist | wc -l)
+          if [ "$expected" -ne "$actual" ]; then
+            echo "::error::dist holds $actual files, where the build recorded $expected digests."
+            exit 1
+          fi
+          cd dist
+          sha256sum --check --strict ../digests/SHA256SUMS
+
+      - name: Create the release with the wheel and the sdist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes

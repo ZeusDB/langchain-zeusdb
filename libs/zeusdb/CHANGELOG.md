@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.2.0] - 2026-12-17
 
 ### Changed
 - Requires `langchain-core` 1.3.3 or later, below 2.0.0.
