@@ -14,12 +14,14 @@ classifiers = [
     "Programming Language :: Python :: 3.11", 
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Operating System :: OS Independent",
     "License :: OSI Approved :: MIT License",
 ]
 dependencies = [
-    "zeusdb>=0.0.8", # The ZeusDB mega package
-    "langchain-core>=0.3.74,<0.4",
+    "zeusdb>=0.3.0,<0.4.0", # The ZeusDB mega package
+    "langchain-core>=1.3.3,<2.0.0",
 ]
 
 [dependency-groups]
@@ -28,13 +30,13 @@ test = [
     "pytest-asyncio>=1.1.0",
     "pytest-socket>=0.7.0", 
     "pytest-watcher>=0.4.3",
-    "langchain-tests>=0.3.5" 
+    "langchain-tests>=1.1.9,<2.0.0"
 ]
 test_integration = [
     "pytest>=8.4.1",
     "pytest-asyncio>=1.1.0",
-    "pytest-socket>=0.7.0", 
-    "langchain-tests>=0.3.5" 
+    "pytest-socket>=0.7.0",
+    "langchain-tests>=1.1.9,<2.0.0"
 ]
 codespell = [
     "codespell>=2.4.1",
@@ -75,6 +77,7 @@ markers = [
     "compile: mark placeholder test used to compile integration tests without running them",
 ]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.uv]
 default-groups = ["lint", "typing", "test", "test_integration"]

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Changed
+- Requires `langchain-core` 1.3.3 or later, below 2.0.0.
+- Requires `zeusdb` 0.3.0 or later, below 0.4.0.
+- Supports Python 3.10 to 3.15.
+- Adding documents raises `ValueError` before it stores anything where a metadata value is not one ZeusDB stores, and names the document, the key and the type.
+- Adding documents raises `ValueError` where two documents in one call share an id.
+- Adding documents raises `ValueError` where metadata holds the key that `text_key` names.
+- Adding documents raises `ValueError` where ZeusDB refuses a document, with ZeusDB's reason for each one.
+- Adding documents raises the embedding model's error where embedding fails.
+- Adding, getting and deleting documents convert ids that are not strings with `str()`.
+- `add_documents` leaves the caller's `Document` objects unchanged.
+- `from_documents` stores each document under its own id, and gives a generated id to each document without one.
+- Searches and `get_by_ids` raise ZeusDB's error where ZeusDB refuses the call, such as for a filter value outside the JSON types.
+- `similarity_search_with_relevance_scores` and its async form apply `score_threshold`, and so do retrievers with `search_type="similarity_score_threshold"`.
+- Relevance scores lie between 0 and 1 under every distance metric, `cosine`, `dot`, `l2` and `l1`, and a distance that is not finite scores 0.
+- `save_index` raises ZeusDB's error where ZeusDB refuses the save.
+- The `ImportError` raised without `langchain-core` names `langchain-core` as the package to install.
+- `LICENSE` names ZeusDB and LangChain, Inc. as copyright holders.
+
+---
+
 ## [0.1.1] - 2025-08-22
 
 ### Added
@@ -83,21 +106,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Comprehensive test suite with LangChain integration tests
 - Full documentation with Jupyter notebook examples
 - Support for Python 3.10, 3.11, and 3.12
-
----
-
-## [Unreleased]
-
-### Added
-<!-- Add new features here -->
-
-### Changed
-<!-- Add changed behavior here -->
-
-### Fixed
-<!-- Add bug fixes here -->
-
-### Removed
-<!-- Add removals/deprecations here -->
 
 ---
